@@ -10,6 +10,12 @@ public sealed class PatchUpdateApplier
     private readonly string _stagingDir;
     private readonly string? _executablePath;
     private readonly PayloadDownloader _download;
+
+    /// <summary>
+    /// The new file for every destination, or null if it gets deleted.
+    /// </summary>
+    private readonly Dictionary<string, string?> _staged = new(StringComparer.OrdinalIgnoreCase);
+
     public delegate byte[] PayloadDownloader(string url);
 
     public PatchUpdateApplier(UpdateManagerSettings settings, string outputDir, string stagingDir, string? executablePath = null, PayloadDownloader? download = null)
@@ -26,13 +32,43 @@ public sealed class PatchUpdateApplier
         if (parts == null || parts.Count == 0)
             throw new PatchUpdateException("Patch update path has no downloaded parts");
 
+        // Closing the client can interrupt this at any time, so nothing gets replaced until everything is downloaded, patched and verified
+        _staged.Clear();
+        foreach (DownloadedUpdatePart? part in parts)
+            ApplyPart(part);
+
+        InstallStagedFiles();
+    }
+
+    private void ApplyPart(DownloadedUpdatePart part)
+    {
+        UpdateManifest manifest = part.Manifest ?? UpdateManifestReader.ReadFromFile(part.Path);
+        UpdateManifestValidator.Validate(manifest, part.ClientIdentifier);
+
+        foreach (UpdateAction action in manifest.Actions)
+            ApplyAction(part, manifest, action);
+
+        _settings.PatchUpdateManifestApplied?.Invoke(new ManifestAppliedEvent(part, manifest));
+    }
+
+    private void InstallStagedFiles()
+    {
         string backupRoot = Path.Combine(_stagingDir, "_backup_" + Guid.NewGuid().ToString("N"));
         Dictionary<string, string?> backups = new(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            foreach (DownloadedUpdatePart? part in parts)
-                ApplyPart(part, backupRoot, backups);
+            foreach (string destination in _staged.Keys)
+                BackupDestination(destination, backupRoot, backups);
+
+            // The client's own files go last, so that an interrupted update still reports the old version and gets repeated
+            foreach (string destination in _staged.Keys)
+                if (!IsClientFile(destination))
+                    InstallStagedFile(destination);
+
+            foreach (string destination in _staged.Keys)
+                if (IsClientFile(destination))
+                    InstallStagedFile(destination);
 
             DeleteDirectoryIfExists(backupRoot);
         }
@@ -44,97 +80,116 @@ public sealed class PatchUpdateApplier
         }
     }
 
-    private void ApplyPart(DownloadedUpdatePart part, string backupRoot, Dictionary<string, string?> backups)
+    private void InstallStagedFile(string destination)
     {
-        UpdateManifest manifest = part.Manifest ?? UpdateManifestReader.ReadFromFile(part.Path);
-        UpdateManifestValidator.Validate(manifest, part.ClientIdentifier);
+        string? source = _staged[destination];
 
-        foreach (var action in manifest.Actions)
-            ApplyAction(part, manifest, action, backupRoot, backups);
-
-        _settings.PatchUpdateManifestApplied?.Invoke(new ManifestAppliedEvent(part, manifest));
+        if (source != null)
+            MoveFileAndReplace(source, destination, _settings.ReplaceCurrentExecutable ? _executablePath : null);
+        else if (File.Exists(destination))
+            MoveExistingFileOutOfTheWay(destination);
     }
 
-    private void ApplyAction(DownloadedUpdatePart part, UpdateManifest manifest, UpdateAction action, string backupRoot, Dictionary<string, string?> backups)
+    /// <summary>
+    /// The version can be in either of "osu!.exe" and "osu!.dll", depending on the runtime.
+    /// </summary>
+    private bool IsClientFile(string destination)
+    {
+        return !string.IsNullOrEmpty(_executablePath) && string.Equals(Path.GetFileNameWithoutExtension(destination), Path.GetFileNameWithoutExtension(_executablePath), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns the file that is going to be at the destination after the previous actions, or null if there is none.
+    /// </summary>
+    private string? GetCurrentFile(string destination)
+    {
+        if (_staged.TryGetValue(destination, out string? staged))
+            return staged;
+
+        return File.Exists(destination) ? destination : null;
+    }
+
+    private void Stage(string destination, string? source)
+    {
+        // Not needed anymore when a later part of the update changes the same file again
+        if (_staged.TryGetValue(destination, out string? previous) && previous != null)
+            TryDeleteFile(previous);
+
+        _staged[destination] = source;
+    }
+
+    private void ApplyAction(DownloadedUpdatePart part, UpdateManifest manifest, UpdateAction action)
     {
         switch (action.Type)
         {
             case "replace":
-                Replace(part, action, backupRoot, backups);
+                Replace(part, action);
                 break;
 
             case "delete":
-                Delete(action, backupRoot, backups);
+                Delete(action);
                 break;
 
             case "store_if_not_exists":
-                StoreIfNotExists(part, action, backupRoot, backups);
+                StoreIfNotExists(part, action);
                 break;
 
             case "patch":
-                Patch(part, manifest, action, backupRoot, backups);
+                Patch(part, manifest, action);
                 break;
         }
     }
 
-    private void Replace(DownloadedUpdatePart part, UpdateAction action, string backupRoot, Dictionary<string, string?> backups)
+    private void Replace(DownloadedUpdatePart part, UpdateAction action)
     {
         string destination = GetDestination(action.Destination);
-        string? desinationMd5 = File.Exists(destination) ? ChecksumUtils.ComputeMd5(destination) : null;
+        string? current = GetCurrentFile(destination);
+        string? desinationMd5 = current != null ? ChecksumUtils.ComputeMd5(current) : null;
 
         if (ChecksumUtils.Md5Equals(desinationMd5, action.Checksum))
             // No need to replace or download
             return;
 
-        string temp = DownloadPayload(part, action.SourceUrlFull, action.Checksum, "replacement");
-        BackupDestination(destination, backupRoot, backups);
-        MoveFileAndReplace(temp, destination, _settings.ReplaceCurrentExecutable ? _executablePath : null);
+        Stage(destination, DownloadPayload(part, action.SourceUrlFull, action.Checksum, "replacement"));
     }
 
-    private void Delete(UpdateAction action, string backupRoot, Dictionary<string, string?> backups)
+    private void Delete(UpdateAction action)
     {
-        string destination = GetDestination(action.Destination);
-        BackupDestination(destination, backupRoot, backups);
-
-        if (File.Exists(destination))
-            MoveExistingFileOutOfTheWay(destination);
+        Stage(GetDestination(action.Destination), null);
     }
 
-    private void StoreIfNotExists(DownloadedUpdatePart part, UpdateAction action, string backupRoot, Dictionary<string, string?> backups)
+    private void StoreIfNotExists(DownloadedUpdatePart part, UpdateAction action)
     {
         string destination = GetDestination(action.Destination);
-        if (File.Exists(destination))
+        if (GetCurrentFile(destination) != null)
             return;
 
-        string temp = DownloadPayload(part, action.SourceUrlFull, action.Checksum, "stored file");
-
-        BackupDestination(destination, backupRoot, backups);
-        MoveFileAndReplace(temp, destination, _settings.ReplaceCurrentExecutable ? _executablePath : null);
+        Stage(destination, DownloadPayload(part, action.SourceUrlFull, action.Checksum, "stored file"));
     }
 
-    private void Patch(DownloadedUpdatePart part, UpdateManifest manifest, UpdateAction action, string backupRoot, Dictionary<string, string?> backups)
+    private void Patch(DownloadedUpdatePart part, UpdateManifest manifest, UpdateAction action)
     {
         string destination = GetDestination(action.Destination);
 
         try
         {
-            if (!File.Exists(destination))
+            string? current = GetCurrentFile(destination);
+            if (current == null)
                 throw new PatchUpdateException($"Cannot patch missing destination: {action.Destination}");
 
-            if (ChecksumUtils.Md5Equals(ChecksumUtils.ComputeMd5(destination), action.Checksum))
+            if (ChecksumUtils.Md5Equals(ChecksumUtils.ComputeMd5(current), action.Checksum))
                 // Already patched
                 return;
 
-            VerifyFileChecksum(destination, action.SourceChecksum, "patch source");
+            VerifyFileChecksum(current, action.SourceChecksum, "patch source");
 
             string patchFile = DownloadPayload(part, action.SourceUrlPatch, action.PatchChecksum, "patch");
 
             string result = Path.Combine(_stagingDir, "patched_" + Guid.NewGuid().ToString("N"));
-            new BSPatcher().Patch(destination, result, patchFile);
+            new BSPatcher().Patch(current, result, patchFile);
             VerifyFileChecksum(result, action.Checksum, "patch result");
 
-            BackupDestination(destination, backupRoot, backups);
-            MoveFileAndReplace(result, destination, _settings.ReplaceCurrentExecutable ? _executablePath : null);
+            Stage(destination, result);
 
             _settings.PatchUpdateFilePatched?.Invoke(new FilePatchedEvent(part, manifest, action, destination));
         }
@@ -144,11 +199,8 @@ public sealed class PatchUpdateApplier
 
             try
             {
-                // Patching the current file did not succeed, so
-                // we have to fall back to downloading the entire file
-                string temp = DownloadPayload(part, action.SourceUrlFull, action.Checksum, "full patch fallback");
-                BackupDestination(destination, backupRoot, backups);
-                MoveFileAndReplace(temp, destination, _settings.ReplaceCurrentExecutable ? _executablePath : null);
+                // Patching the current file did not succeed, so we have to fall back to downloading the entire file
+                Stage(destination, DownloadPayload(part, action.SourceUrlFull, action.Checksum, "full patch fallback"));
             }
             catch (Exception fallbackException)
             {

@@ -225,6 +225,82 @@ public class PatchUpdateTests
         Assert.Equal("before second", File.ReadAllText(secondPath));
     }
 
+    [Fact]
+    public void ReplacesNothingUntilEverythingIsDownloaded()
+    {
+        using TempDirectory temp = new();
+        string installDirectory = Path.Combine(temp.Path, "install");
+        string stagingDirectory = Path.Combine(temp.Path, "staging");
+        Directory.CreateDirectory(installDirectory);
+        Directory.CreateDirectory(stagingDirectory);
+
+        foreach (string filename in new[] { "osu!.dll", "osu.dll", "removed.dll" })
+            File.WriteAllText(Path.Combine(installDirectory, filename), "1.0.0");
+
+        // Both parts change the same files, and the second one also removes a file that the first one added
+        DownloadedUpdatePart first = CreatePart("1.0.0", "1.0.1",
+            CreateReplaceAction("osu!.dll", "1.0.1"),
+            CreateReplaceAction("osu.dll", "1.0.1"),
+            CreateReplaceAction("temporary.dll", "1.0.1"),
+            new UpdateAction { Type = "delete", Destination = "removed.dll" });
+
+        DownloadedUpdatePart second = CreatePart("1.0.1", "1.0.2",
+            CreateReplaceAction("osu!.dll", "1.0.2"),
+            CreateReplaceAction("osu.dll", "1.0.2"),
+            new UpdateAction { Type = "delete", Destination = "temporary.dll" });
+
+        int downloads = 0;
+        UpdateManagerSettings settings = new() { ValidatePatchUpdateChecksums = true };
+
+        PatchUpdateApplier applier = new(settings, installDirectory, stagingDirectory, Path.Combine(installDirectory, "osu!.exe"), url =>
+        {
+            downloads++;
+
+            // The client can get closed during any download, so all files need to belong to the same version
+            Assert.Equal(3, Directory.GetFiles(installDirectory).Length);
+            foreach (string file in Directory.GetFiles(installDirectory))
+                Assert.Equal("1.0.0", File.ReadAllText(file));
+
+            return Encoding.UTF8.GetBytes(url.Substring(url.LastIndexOf('/') + 1));
+        });
+
+        applier.Apply([first, second]);
+
+        Assert.Equal(5, downloads);
+        Assert.Equal("1.0.2", File.ReadAllText(Path.Combine(installDirectory, "osu!.dll")));
+        Assert.Equal("1.0.2", File.ReadAllText(Path.Combine(installDirectory, "osu.dll")));
+        Assert.Equal(2, Directory.GetFiles(installDirectory).Length);
+    }
+
+    private static UpdateAction CreateReplaceAction(string destination, string content)
+    {
+        return new UpdateAction
+        {
+            Type = "replace",
+            SourceUrlFull = "https://updates.test/" + content,
+            Destination = destination,
+            Checksum = ChecksumUtils.ComputeMd5(Encoding.UTF8.GetBytes(content))
+        };
+    }
+
+    private static DownloadedUpdatePart CreatePart(string from, string to, params UpdateAction[] actions)
+    {
+        return new DownloadedUpdatePart
+        {
+            ClientIdentifier = ClientIdentifier,
+            Version = to,
+            ManifestUrl = "https://updates.test/manifest.json",
+            Manifest = new UpdateManifest
+            {
+                FormatVersion = UpdateManifestValidator.SupportedFormatVersion,
+                Client = ClientIdentifier,
+                From = new UpdateManifestEndpoint { Version = from, ExecutableChecksum = ChecksumUtils.ComputeMd5(Encoding.UTF8.GetBytes(from)) },
+                To = new UpdateManifestEndpoint { Version = to, ExecutableChecksum = ChecksumUtils.ComputeMd5(Encoding.UTF8.GetBytes(to)) },
+                Actions = [.. actions]
+            }
+        };
+    }
+
     private static ModdedReleaseUpdateModel FetchCandidateUpdateOrSkip(string? checksum = null)
     {
         checksum ??= ComputeCandidateChecksum();
