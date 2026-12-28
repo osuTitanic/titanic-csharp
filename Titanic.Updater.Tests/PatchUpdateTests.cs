@@ -123,23 +123,23 @@ public class PatchUpdateTests
         Assert.Contains("osu!.exe", patchActionDestinations);
         Assert.All(patchedDestinations, destination => Assert.Contains(destination, patchActionDestinations));
 
-        // A multi-part update can patch the same file more than once
-        // Only the last patch checksum for each destination should match the final file
+        // A multi-part update can change the same file more than once, and a patched file can also be replaced or deleted later
+        // Only the last checksum for each destination should match the final file
         Dictionary<string, string> latestChecksumByDestination = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (UpdateAction action in downloadedUpdate.Parts.SelectMany(part => part.Manifest.Actions))
         {
-            if (!string.Equals(action.Type, "patch", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            latestChecksumByDestination[action.Destination] = action.Checksum;
+            if (string.Equals(action.Type, "patch", StringComparison.OrdinalIgnoreCase) || string.Equals(action.Type, "replace", StringComparison.OrdinalIgnoreCase))
+                latestChecksumByDestination[action.Destination] = action.Checksum;
+            else if (string.Equals(action.Type, "delete", StringComparison.OrdinalIgnoreCase))
+                latestChecksumByDestination.Remove(action.Destination);
         }
 
-        foreach (KeyValuePair<string, string> patch in latestChecksumByDestination)
+        foreach (KeyValuePair<string, string> file in latestChecksumByDestination)
         {
-            string destination = Path.Combine(installDirectory, patch.Key);
-            Assert.True(File.Exists(destination), $"Expected patched file to exist: {patch.Key}");
-            Assert.Equal(patch.Value, ChecksumUtils.ComputeMd5(destination));
+            string destination = Path.Combine(installDirectory, file.Key);
+            Assert.True(File.Exists(destination), $"Expected updated file to exist: {file.Key}");
+            Assert.Equal(file.Value, ChecksumUtils.ComputeMd5(destination));
         }
 
         Assert.Contains(updateModel.TargetRelease.Version, appliedVersions);
