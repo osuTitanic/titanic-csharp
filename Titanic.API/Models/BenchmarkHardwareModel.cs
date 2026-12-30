@@ -25,6 +25,9 @@ namespace Titanic.API.Models
         [JsonProperty("cpu")]
         public string CPU { get; set; }
 
+        [JsonProperty("cpu_speed")]
+        public int? CPUSpeed { get; set; }
+
         [JsonProperty("cores")]
         public int Cores { get; set; }
 
